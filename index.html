@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV offload calculator</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0e1116; color: #e6e9ef; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  p.sub, .note { color: #9aa4b2; margin: 0 0 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  fieldset, .panel { border: 1px solid #2a313c; border-radius: 10px; background: #161b22; padding: 14px; margin: 0; min-width: 0; }
+  legend { color: #9aa4b2; padding: 0 6px; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 6px 0; }
+  input { width: 130px; flex: none; background: #0e1116; color: inherit; border: 1px solid #38414f; border-radius: 6px; padding: 5px 8px; font: inherit; }
+  input:invalid { border-color: #f0626e; }
+  #banner { border-radius: 10px; padding: 14px 16px; margin: 0 0 16px; border: 2px solid #38414f; }
+  #banner strong { font-size: 1.3rem; }
+  #banner ul { margin: 6px 0 0; padding-left: 20px; }
+  #banner.offload { border-color: #3fb27f; background: #10261d; }
+  #banner.store_threshold { border-color: #e0a93b; background: #2a2210; }
+  #banner.skip, #banner.error { border-color: #f0626e; background: #2b1519; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 6px 0; border-bottom: 1px solid #2a313c; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; padding-left: 12px; }
+  button { background: #222a35; color: inherit; border: 1px solid #38414f; border-radius: 6px; padding: 7px 12px; font: inherit; cursor: pointer; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Does KV cache CPU offload pay off?</h1>
+  <p class="sub">Starting values are <b>demo defaults</b>, not measurements. Replace them with yours. Decimal units: 1 GB = 1000³ bytes.</p>
+  <div id="banner" role="status"></div>
+  <div class="grid">
+    <form id="form">
+      <fieldset>
+        <legend>Workload and hardware (demo defaults)</legend>
+        <div id="main-inputs"></div>
+      </fieldset>
+      <fieldset style="margin-top:16px">
+        <legend>Model shape (demo defaults)</legend>
+        <div id="model-inputs"></div>
+      </fieldset>
+      <button type="reset">Reset to demo defaults</button>
+    </form>
+    <div>
+      <div class="panel"><table><tbody id="results"></tbody></table></div>
+      <p class="note" style="margin-top:12px">Analytical estimate only: constant prefill cost per token and an uncontended PCIe link. Measure on your own server before acting.</p>
+    </div>
+  </div>
+</main>
+<script>
+// BEGIN CORE (kept in step with kv_offload.py; the tests run this block)
+const GB = 1e9;
+const STORE_TRAFFIC_LIMIT_PCT = 30;
+const DEFAULTS = {
+  layers: 32, kv_heads: 8, head_dim: 128, dtype_bytes: 2, prefix_tokens: 32768,
+  gpu_pool_gb: 40, cpu_tier_gb: 200, pcie_gb_s: 25, prefill_ms_per_token: 0.02,
+  reuse_probability: 0.5, store_overlap: 0.9, requests_per_sec: 10, unique_prompt_tokens: 8192
+};
+const POSITIVE = ["layers", "kv_heads", "head_dim", "dtype_bytes", "prefix_tokens", "pcie_gb_s"];
+const FRACTIONS = ["reuse_probability", "store_overlap"];
+const INTEGERS = ["layers", "kv_heads", "head_dim", "dtype_bytes", "prefix_tokens", "unique_prompt_tokens"];
+
+function compute(overrides) {
+  const p = Object.assign({}, DEFAULTS, overrides);
+  for (const [name, v] of Object.entries(p)) {
+    if (!Number.isFinite(v)) throw new Error(name + " must be a finite number");
+    if (INTEGERS.includes(name) && !Number.isInteger(v)) throw new Error(name + " must be a whole number");
+    if (POSITIVE.includes(name) && v <= 0) throw new Error(name + " must be greater than 0");
+    if (v < 0) throw new Error(name + " must not be negative");
+    if (FRACTIONS.includes(name) && v > 1) throw new Error(name + " must be between 0 and 1");
+  }
+  const bpt = 2 * p.layers * p.kv_heads * p.head_dim * p.dtype_bytes;
+  const prefixBytes = p.prefix_tokens * bpt;
+  const prefixGb = prefixBytes / GB;
+  const loadMs = prefixGb / p.pcie_gb_s * 1000;
+  const recomputeMs = p.prefix_tokens * p.prefill_ms_per_token;
+  const savedMs = recomputeMs - loadMs;
+  const storeCostMs = (1 - p.store_overlap) * loadMs;
+  const beReuse = savedMs > 0 ? storeCostMs / savedMs : null;
+  const netMs = p.reuse_probability * savedMs - storeCostMs;
+  const traffic = p.requests_per_sec * p.unique_prompt_tokens * bpt / GB;
+  const pct = traffic / p.pcie_gb_s * 100;
+
+  const reasons = [];
+  let verdict = null;
+  if (prefixBytes > p.cpu_tier_gb * GB) {
+    verdict = "skip";
+    reasons.push(`The prefix (${prefixGb.toFixed(3)} GB) does not fit in the CPU tier (${p.cpu_tier_gb} GB).`);
+  }
+  if (savedMs <= 0) {
+    verdict = "skip";
+    reasons.push(`Loading (${loadMs.toFixed(1)} ms) is not faster than recomputing (${recomputeMs.toFixed(1)} ms).`);
+  } else if (netMs <= 0) {
+    verdict = "skip";
+    reasons.push(`Reuse probability ${p.reuse_probability} does not exceed the break-even ${beReuse.toFixed(4)}: the store cost is not repaid.`);
+  }
+  if (verdict === null) {
+    reasons.push(`Loading (${loadMs.toFixed(1)} ms) beats recomputing (${recomputeMs.toFixed(1)} ms); expected net saving is ${netMs.toFixed(1)} ms per prefix.`);
+    if (pct >= STORE_TRAFFIC_LIMIT_PCT) {
+      verdict = "store_threshold";
+      reasons.push(`Storing unique prompts needs ${traffic.toFixed(3)} GB/s, ${pct.toFixed(1)}% of PCIe (limit ${STORE_TRAFFIC_LIMIT_PCT}%). Offload, but only store prefixes that are likely to be reused.`);
+    } else {
+      verdict = "offload";
+      reasons.push(`Unique-prompt store traffic is ${pct.toFixed(1)}% of PCIe, under the ${STORE_TRAFFIC_LIMIT_PCT}% limit.`);
+    }
+  }
+  return {
+    inputs: p,
+    kv_bytes_per_token: bpt,
+    gpu_pool_tokens: Math.round(p.gpu_pool_gb * GB / bpt),
+    cpu_tier_tokens: Math.round(p.cpu_tier_gb * GB / bpt),
+    prefix_kv_gb: prefixGb,
+    load_ms: loadMs,
+    store_ms: loadMs,
+    recompute_ms: recomputeMs,
+    break_even_bandwidth_gb_s: recomputeMs > 0 ? prefixGb / (recomputeMs / 1000) : null,
+    break_even_reuse_probability: beReuse,
+    expected_net_saving_ms: netMs,
+    store_traffic_gb_s: traffic,
+    store_traffic_pct_pcie: pct,
+    verdict: verdict,
+    reasons: reasons
+  };
+}
+// END CORE
+
+const MAIN = [
+  ["prefix_tokens", "Prefix length (tokens)"],
+  ["pcie_gb_s", "PCIe bandwidth (GB/s)"],
+  ["prefill_ms_per_token", "Prefill cost (ms/token)"],
+  ["reuse_probability", "Reuse probability (0–1)"],
+  ["store_overlap", "Store overlap (0–1)"],
+  ["requests_per_sec", "Requests per second"],
+  ["unique_prompt_tokens", "Unique tokens per prompt"],
+  ["gpu_pool_gb", "GPU KV pool (GB)"],
+  ["cpu_tier_gb", "CPU tier (GB)"]
+];
+const MODEL = [
+  ["layers", "Layers"], ["kv_heads", "KV heads"],
+  ["head_dim", "Head dimension"], ["dtype_bytes", "Bytes per element"]
+];
+const LABELS = { offload: "Offload", store_threshold: "Use store_threshold", skip: "Skip offload" };
+
+function addInputs(id, fields) {
+  const box = document.getElementById(id);
+  for (const [name, text] of fields) {
+    const label = document.createElement("label");
+    label.textContent = text;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.name = name;
+    input.defaultValue = DEFAULTS[name];
+    input.min = 0;
+    input.step = INTEGERS.includes(name) ? 1 : "any";
+    if (FRACTIONS.includes(name)) input.max = 1;
+    label.appendChild(input);
+    box.appendChild(label);
+  }
+}
+
+function update() {
+  const values = {};
+  for (const input of document.querySelectorAll("#form input")) {
+    values[input.name] = input.value.trim() === "" ? NaN : Number(input.value);
+  }
+  const banner = document.getElementById("banner");
+  const body = document.getElementById("results");
+  let r;
+  try {
+    r = compute(values);
+  } catch (err) {
+    banner.className = "error";
+    banner.textContent = "Check inputs: " + err.message;
+    body.textContent = "";
+    return;
+  }
+  const n = v => v.toLocaleString("en-US");
+  const reuse = r.break_even_reuse_probability;
+  const bw = r.break_even_bandwidth_gb_s;
+  const rows = [
+    ["KV bytes per token", n(r.kv_bytes_per_token)],
+    ["Tokens in GPU pool", n(r.gpu_pool_tokens)],
+    ["Tokens in CPU tier", n(r.cpu_tier_tokens)],
+    ["Prefix KV size", r.prefix_kv_gb.toFixed(3) + " GB"],
+    ["Load from CPU", r.load_ms.toFixed(1) + " ms"],
+    ["Recompute (prefill)", r.recompute_ms.toFixed(2) + " ms"],
+    ["Break-even bandwidth", bw === null ? "none (recompute is free)" : bw.toFixed(4) + " GB/s"],
+    ["Break-even reuse probability", reuse === null ? "never pays" : reuse.toFixed(4) + (reuse > 1 ? " (never pays)" : "")],
+    ["Expected net saving", r.expected_net_saving_ms.toFixed(1) + " ms"],
+    ["Unique store traffic", r.store_traffic_gb_s.toFixed(3) + " GB/s"],
+    ["Share of PCIe", r.store_traffic_pct_pcie.toFixed(1) + "%"]
+  ];
+  body.textContent = "";
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const cell of row) tr.insertCell().textContent = cell;
+  }
+  banner.className = r.verdict;
+  banner.textContent = "";
+  const title = document.createElement("strong");
+  title.textContent = "Verdict: " + LABELS[r.verdict];
+  const list = document.createElement("ul");
+  for (const reason of r.reasons) list.appendChild(document.createElement("li")).textContent = reason;
+  banner.append(title, list);
+}
+
+addInputs("main-inputs", MAIN);
+addInputs("model-inputs", MODEL);
+const form = document.getElementById("form");
+form.addEventListener("input", update);
+form.addEventListener("submit", e => e.preventDefault());
+form.addEventListener("reset", () => setTimeout(update, 0));
+update();
+</script>
+</body>
+</html>
